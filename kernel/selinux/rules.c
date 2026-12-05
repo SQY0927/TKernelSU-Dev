@@ -11,6 +11,7 @@
 #include "klog.h" // IWYU pragma: keep
 #include "selinux.h"
 #include "sepolicy.h"
+#include "feature/selinux_hide.h"
 #include "ss/services.h"
 #include "ss/symtab.h"
 #include "linux/lsm_audit.h" // IWYU pragma: keep
@@ -470,6 +471,12 @@ static int apply_one_sepolicy_cmd(struct policydb *db, const struct sepol_data *
     }
 }
 
+static void note_new_type(const char *name, void *arg)
+{
+    if (!ksu_exists((struct policydb *)arg, name))
+        ksu_selinux_hide_note_type(name);
+}
+
 int handle_sepolicy(void __user *user_data, u64 data_len)
 {
     struct selinux_policy *pol, *old_pol;
@@ -558,6 +565,12 @@ int handle_sepolicy(void __user *user_data, u64 data_len)
     pol->latest_granting = old_pol->latest_granting + 1;
     if (!ksu_advance_original_types(db, &old_pol->policydb, old_pol->latest_granting, pol->latest_granting))
         pr_warn("failed to carry original type metadata, use backup lookups\n");
+
+    /*
+     * Types that this batch added must stay invisible to app uids afterwards.
+     * They do not carry a ksu prefix, so the hiding layer has to be told.
+     */
+    ksu_for_each_type(db, note_new_type, &old_pol->policydb);
 
     rcu_assign_pointer(selinux_state.policy, pol);
     synchronize_rcu();

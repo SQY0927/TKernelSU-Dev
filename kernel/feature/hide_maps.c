@@ -14,7 +14,6 @@
 
 #include "arch.h"
 #include "infra/symbol_resolver.h"
-#include "hook/patch_memory.h"
 #include "klog.h" // IWYU pragma: keep
 #include "selinux/selinux.h"
 
@@ -195,113 +194,6 @@ static bool hide_maps_rewrite(struct seq_file *m, size_t start)
     return true;
 }
 
-typedef int (*hide_maps_show_fn)(struct seq_file *m, void *v);
-
-static hide_maps_show_fn orig_maps_show, orig_smaps_show, orig_smaps_rollup_show;
-static void **maps_show_slot, **smaps_show_slot, **smaps_rollup_show_slot;
-
-static int hide_maps_show_common(struct seq_file *m, void *v, hide_maps_show_fn orig)
-{
-    size_t start = m ? m->count : 0;
-    int ret = orig(m, v);
-
-    if (!ret && m && m->count > start && !hide_maps_reader_exempt())
-        (void)hide_maps_rewrite(m, start);
-    return ret;
-}
-
-static int my_show_map_vma(struct seq_file *m, void *v)
-{
-    return hide_maps_show_common(m, v, orig_maps_show);
-}
-
-static int my_show_smap(struct seq_file *m, void *v)
-{
-    return hide_maps_show_common(m, v, orig_smaps_show);
-}
-
-static int hide_maps_patch_show(const char *ops_name, const char *show_name, hide_maps_show_fn replacement,
-                                hide_maps_show_fn *orig, void ***slot)
-{
-    unsigned long ops_addr = find_kernel_symbol_exact(ops_name);
-    unsigned long show_addr = find_kernel_symbol_exact(show_name);
-    void **show_slot;
-    hide_maps_show_fn cur;
-
-    if (!ops_addr || !show_addr)
-        return -ENOENT;
-
-    show_slot = (void **)(ops_addr + offsetof(struct seq_operations, show));
-    cur = (hide_maps_show_fn)READ_ONCE(*show_slot);
-    if (cur != (hide_maps_show_fn)show_addr)
-        return -EINVAL;
-
-    /* Publish the original before the slot starts pointing at our wrapper. */
-    *orig = cur;
-    *slot = show_slot;
-    if (ksu_patch_text(show_slot, &replacement, sizeof(replacement), KSU_PATCH_TEXT_FLUSH_DCACHE)) {
-        *orig = NULL;
-        *slot = NULL;
-        return -EFAULT;
-    }
-    smp_wmb();
-    return 0;
-}
-
-static int hide_maps_install_show(void)
-{
-    int ret;
-
-    ret = hide_maps_patch_show("proc_pid_maps_op", "show_map_vma", my_show_map_vma, &orig_maps_show, &maps_show_slot);
-    if (ret)
-        return ret;
-
-    ret = hide_maps_patch_show("proc_pid_smaps_op", "show_smap", my_show_smap, &orig_smaps_show, &smaps_show_slot);
-    if (ret) {
-        hide_maps_show_fn orig;
-
-        if (maps_show_slot && orig_maps_show) {
-            orig = orig_maps_show;
-            ksu_patch_text(maps_show_slot, &orig, sizeof(orig), KSU_PATCH_TEXT_FLUSH_DCACHE);
-            maps_show_slot = NULL;
-            orig_maps_show = NULL;
-        }
-        return ret;
-    }
-
-    /*
-     * smaps_rollup shares show_smap; the old kretprobe covered it as well.
-     * It is optional: older kernels may not export the ops symbol.
-     */
-    (void)hide_maps_patch_show("proc_pid_smaps_rollup_op", "show_smap", my_show_smap, &orig_smaps_rollup_show,
-                               &smaps_rollup_show_slot);
-    return 0;
-}
-
-static void hide_maps_uninstall_show(void)
-{
-    hide_maps_show_fn orig;
-
-    if (smaps_rollup_show_slot && orig_smaps_rollup_show) {
-        orig = orig_smaps_rollup_show;
-        ksu_patch_text(smaps_rollup_show_slot, &orig, sizeof(orig), KSU_PATCH_TEXT_FLUSH_DCACHE);
-        smaps_rollup_show_slot = NULL;
-        orig_smaps_rollup_show = NULL;
-    }
-    if (smaps_show_slot && orig_smaps_show) {
-        orig = orig_smaps_show;
-        ksu_patch_text(smaps_show_slot, &orig, sizeof(orig), KSU_PATCH_TEXT_FLUSH_DCACHE);
-        smaps_show_slot = NULL;
-        orig_smaps_show = NULL;
-    }
-    if (maps_show_slot && orig_maps_show) {
-        orig = orig_maps_show;
-        ksu_patch_text(maps_show_slot, &orig, sizeof(orig), KSU_PATCH_TEXT_FLUSH_DCACHE);
-        maps_show_slot = NULL;
-        orig_maps_show = NULL;
-    }
-}
-
 static int hide_maps_entry(struct kretprobe_instance *ri, struct pt_regs *regs)
 {
     struct hide_maps_ctx *ctx = (struct hide_maps_ctx *)ri->data;
@@ -405,22 +297,17 @@ void __init ksu_hide_maps_init(void)
         return;
     }
 
-    ret = hide_maps_install_show();
+    ret = hide_maps_install_one(&hide_maps_vma_krp, "show_map_vma");
     if (ret) {
-        pr_warn("hide_maps: seq_ops patch failed: %d, fallback to kretprobe\n", ret);
+        pr_warn("hide_maps: show_map_vma unavailable: %d, feature inert\n", ret);
+        return;
+    }
 
-        ret = hide_maps_install_one(&hide_maps_vma_krp, "show_map_vma");
-        if (ret) {
-            pr_warn("hide_maps: show_map_vma unavailable: %d, feature inert\n", ret);
-            return;
-        }
-
-        ret = hide_maps_install_one(&hide_maps_smap_krp, "show_smap");
-        if (ret) {
-            pr_warn("hide_maps: show_smap unavailable: %d, feature inert\n", ret);
-            unregister_kretprobe(&hide_maps_vma_krp);
-            return;
-        }
+    ret = hide_maps_install_one(&hide_maps_smap_krp, "show_smap");
+    if (ret) {
+        pr_warn("hide_maps: show_smap unavailable: %d, feature inert\n", ret);
+        unregister_kretprobe(&hide_maps_vma_krp);
+        return;
     }
 
     WRITE_ONCE(ksu_hide_maps_registered, true);
@@ -430,12 +317,8 @@ void __init ksu_hide_maps_init(void)
 void __exit ksu_hide_maps_exit(void)
 {
     if (READ_ONCE(ksu_hide_maps_registered)) {
-        if (maps_show_slot || smaps_show_slot || smaps_rollup_show_slot) {
-            hide_maps_uninstall_show();
-        } else {
-            unregister_kretprobe(&hide_maps_smap_krp);
-            unregister_kretprobe(&hide_maps_vma_krp);
-        }
+        unregister_kretprobe(&hide_maps_smap_krp);
+        unregister_kretprobe(&hide_maps_vma_krp);
         WRITE_ONCE(ksu_hide_maps_registered, false);
     }
 }

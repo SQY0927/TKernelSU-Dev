@@ -101,284 +101,99 @@ static write_op_fn orig_context_write, orig_access_write;
 #define ksu_task_security_struct cred_security_struct
 #endif
 
-/* flask class index of "process"; av_permissions.h defines it on most trees */
-#ifndef SECCLASS_PROCESS
-#define SECCLASS_PROCESS 2
-#endif
-
-/*
- * Diagnostic bits (module param probe_mode): forward one hook straight to the
- * stock handler so a probe sees byte-identical behaviour and cost.
- */
-extern int ksu_probe_mode;
-#define KSU_PROBE_CONTEXT (1 << 0)
-#define KSU_PROBE_ACCESS (1 << 1)
-#define KSU_PROBE_SETPROCATTR (1 << 2)
-#define KSU_PROBE_SETXATTR (1 << 3)
-#define KSU_PROBE_ALL (KSU_PROBE_CONTEXT | KSU_PROBE_ACCESS | KSU_PROBE_SETPROCATTR | KSU_PROBE_SETXATTR)
-
-/*
- * Set of type names that exist in the pre-KSU policy snapshot.
- *
- * The snapshot is the ground truth for "what would a stock kernel accept":
- * anything not in it was added by our load_policy and must look nonexistent.
- * Walking the policy tree per query would cost microseconds, which is exactly
- * what a timing side channel measures, so the names are hashed once at enable
- * time and the hot path only does a table lookup.
- */
-#define KSU_TYPE_HASH_BITS 12
-#define KSU_TYPE_HASH_MASK ((1u << KSU_TYPE_HASH_BITS) - 1)
-
-static u64 ksu_type_hashes[KSU_TYPE_HASH_MASK + 1];
-static bool ksu_type_set_ready;
-
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 8, 0)
-#define ksu_types_hashtab(policydb) (&(policydb)->p_types.table)
-#else
-#define ksu_types_hashtab(policydb) ((policydb)->p_types.table)
-#endif
-
-static u64 ksu_hash_type(const char *s, size_t len)
-{
-    u64 h = 1469598103934665603ULL;
-
-    while (len--) {
-        h ^= (u8)*s++;
-        h *= 1099511628211ULL;
-    }
-    return h | 1ULL; /* 0 marks an empty slot */
-}
-
-static bool ksu_type_set_insert(u64 h)
-{
-    u32 slot = (u32)h & KSU_TYPE_HASH_MASK;
-    u32 n;
-
-    for (n = 0; n <= KSU_TYPE_HASH_MASK; n++) {
-        u64 cur = READ_ONCE(ksu_type_hashes[slot]);
-
-        if (!cur) {
-            WRITE_ONCE(ksu_type_hashes[slot], h);
-            return true;
-        }
-        if (cur == h)
-            return false;
-        slot = (slot + 1) & KSU_TYPE_HASH_MASK;
-    }
-    return false;
-}
-
-static bool ksu_type_set_has(u64 h)
-{
-    u32 slot = (u32)h & KSU_TYPE_HASH_MASK;
-    u32 n;
-
-    for (n = 0; n <= KSU_TYPE_HASH_MASK; n++) {
-        u64 cur = READ_ONCE(ksu_type_hashes[slot]);
-
-        if (!cur)
-            return false;
-        if (cur == h)
-            return true;
-        slot = (slot + 1) & KSU_TYPE_HASH_MASK;
-    }
-    return false;
-}
-
-static void ksu_type_set_reset(void)
-{
-    memset(ksu_type_hashes, 0, sizeof(ksu_type_hashes));
-    WRITE_ONCE(ksu_type_set_ready, false);
-}
-
-static bool ksu_type_set_probe(const char *name)
-{
-    return ksu_type_set_has(ksu_hash_type(name, strlen(name)));
-}
-
-static void ksu_type_set_build(void)
-{
-    struct hashtab *htab;
-    struct hashtab_node *node;
-    unsigned int count = 0;
-    u32 i;
-
-    ksu_type_set_reset();
-    if (!backup_sepolicy)
-        return;
-
-    htab = ksu_types_hashtab(&backup_sepolicy->policydb);
-    if (!htab || !htab->htable || !htab->size || htab->size > (1u << 20))
-        return;
-
-    for (i = 0; i < htab->size; i++) {
-        for (node = htab->htable[i]; node; node = node->next) {
-            if (!node->key)
-                continue;
-            if (ksu_type_set_insert(ksu_hash_type(node->key, strlen(node->key))))
-                count++;
-        }
-    }
-
-    /*
-     * A wrong mirror of the policy structures yields an almost empty table
-     * instead of failing outright. Treat that as "no snapshot": rejecting every
-     * context would stop zygote from spawning app processes.
-     */
-    if (count < 64 || !ksu_type_set_probe("untrusted_app") || !ksu_type_set_probe("system_server") ||
-        !ksu_type_set_probe("platform_app") || !ksu_type_set_probe("init")) {
-        pr_err("selinux_hide: type snapshot unusable (%u types), hiding disabled\n", count);
-        ksu_type_set_reset();
-        return;
-    }
-
-    smp_wmb();
-    WRITE_ONCE(ksu_type_set_ready, true);
-    pr_info("selinux_hide: type snapshot built: %u types\n", count);
-}
-
-/* u:r:type:s0 / u:object_r:type:s0 - the third field is the type. */
-static bool ksu_context_type_slice(const char *s, size_t len, const char **type, size_t *type_len)
-{
-    size_t i, colons = 0, start = 0;
-
-    for (i = 0; i < len; i++) {
-        if (s[i] == '\n')
-            break;
-        if (s[i] != ':')
-            continue;
-
-        colons++;
-        if (colons == 2) {
-            start = i + 1;
-        } else if (colons == 3) {
-            *type = s + start;
-            *type_len = i - start;
-            return *type_len > 0;
-        }
-    }
-    return false;
-}
-
-/* Bounded substring search inside a type name slice (not NUL-terminated). */
-static bool ksu_slice_contains(const char *s, size_t len, const char *needle, size_t nlen)
-{
-    size_t i;
-
-    if (!nlen || nlen > len)
-        return false;
-
-    for (i = 0; i + nlen <= len; i++) {
-        if (!memcmp(s + i, needle, nlen))
-            return true;
-    }
-    return false;
-}
-
-/*
- * True when the type exists in the pre-KSU policy. Unparsable input and a
- * table that is not built yet both defer to the stock handler, so the hooks
- * can never make a stock-valid context fail.
- */
-static bool ksu_type_is_stock_known(const char *s, size_t len)
-{
-    const char *type;
-    size_t type_len;
-
-    if (!ksu_context_type_slice(s, len, &type, &type_len))
-        return true;
-
-    /*
-     * KSU only ever adds types named ksu / ksu_file / lsposed_*. Checking the
-     * name first keeps the hooks effective even when the snapshot cannot be
-     * built (mirror mismatch), so hiding never silently disappears.
-     */
-    if (ksu_slice_contains(type, type_len, "ksu", 3) || ksu_slice_contains(type, type_len, "lsposed", 7))
-        return false;
-
-    if (!READ_ONCE(ksu_type_set_ready))
-        return true;
-
-    return ksu_type_set_has(ksu_hash_type(type, type_len));
-}
-
-/*
- * Both hooks answer on the live policy, not on the backup snapshot, so the
- * work done per call, the selinux caches and the memory locality match what a
- * stock kernel touches exactly. That removes the timing difference a probe can
- * measure between a hooked and an unhooked kernel.
- *
- * Hiding is preserved because every rule ksu adds has a type named "ksu" on
- * one side (selinux/rules.c), and the type only exists after our load_policy.
- * Rejecting those names is therefore the same answer the backup snapshot would
- * give: a stock policy has neither the type nor its rules.
- */
 static ssize_t my_write_context(struct file *file, char *buf, size_t size)
 {
+    // apply to all app uids
+    if (likely(current_uid().val < 10000)) {
+        return orig_context_write(file, buf, size);
+    }
+    char *canon = NULL;
+    u32 sid, len;
     ssize_t length;
 
-    if (unlikely(ksu_probe_mode & KSU_PROBE_CONTEXT))
-        return orig_context_write(file, buf, size);
+    length =
+        ksu_avc_has_perm_compat(current_sid(), SECINITSID_SECURITY, SECCLASS_SECURITY, SECURITY__CHECK_CONTEXT, NULL);
+    if (length)
+        goto out;
+    length = security_context_to_sid_with_policy(backup_sepolicy, buf, size, &sid, SECSID_NULL, GFP_KERNEL, NULL, NULL);
+    if (length) {
+        goto out;
+    }
 
-    // apply to all app uids
-    if (likely(current_uid().val < 10000))
-        return orig_context_write(file, buf, size);
+    length = security_sid_to_context_with_policy(backup_sepolicy, sid, &canon, &len);
+    if (length)
+        goto out;
 
-    /*
-     * Let the stock handler answer first: a broken snapshot can then only stop
-     * hiding, it can never turn a valid context into a failure. The context is
-     * only rewritten to the stock error when the snapshot positively says the
-     * type does not exist in the pre-KSU policy.
-     */
-    length = orig_context_write(file, buf, size);
-    if (length <= 0)
-        return length;
+    length = -ERANGE;
+    if (len > SIMPLE_TRANSACTION_LIMIT) {
+        pr_err("SELinux: %s:  context size (%u) exceeds "
+               "payload max\n",
+               __func__, len);
+        goto out;
+    }
 
-    if (!ksu_type_is_stock_known(buf, length))
-        return -EINVAL;
-
+    memcpy(buf, canon, len);
+    length = len;
+out:
+    kfree(canon);
     return length;
 }
 
 static ssize_t my_write_access(struct file *file, char *buf, size_t size)
 {
-    char scon[512], tcon[512];
-    u32 allowed, auditallow, auditdeny, flags, seqno, ignored;
-    u16 tclass;
-    ssize_t length;
-
-    if (unlikely(ksu_probe_mode & KSU_PROBE_ACCESS)) {
-        return orig_access_write(file, buf, size);
-    }
-
     // apply to all app uids
     if (likely(current_uid().val < 10000)) {
         return orig_access_write(file, buf, size);
     }
+    char *scon = NULL, *tcon = NULL;
+    u32 ssid, tsid, sconlen, tconlen;
+    u16 tclass;
+    struct av_decision avd;
+    ssize_t length;
+
+    length = ksu_avc_has_perm_compat(current_sid(), SECINITSID_SECURITY, SECCLASS_SECURITY, SECURITY__COMPUTE_AV, NULL);
+    if (length)
+        goto out;
+
+    length = -ENOMEM;
+    scon = kzalloc(size + 1, GFP_KERNEL);
+    if (!scon)
+        goto out;
+
+    length = -ENOMEM;
+    tcon = kzalloc(size + 1, GFP_KERNEL);
+    if (!tcon)
+        goto out;
 
     length = -EINVAL;
-    if (sscanf(buf, "%511s %511s %hu", scon, tcon, &tclass) != 3)
-        return length;
+    if (sscanf(buf, "%s %s %hu", scon, tcon, &tclass) != 3)
+        goto out;
 
-    /* The stock handler overwrites buf with its answer, so parse beforehand. */
-    length = orig_access_write(file, buf, size);
-    if (length <= 0)
-        return length;
+    sconlen = strlen(scon);
+    tconlen = strlen(tcon);
 
-    /* A type that only exists after ksu's load_policy must look nonexistent. */
-    if (!ksu_type_is_stock_known(scon, strlen(scon)) || !ksu_type_is_stock_known(tcon, strlen(tcon)))
-        return -EINVAL;
+    length =
+        security_context_to_sid_with_policy(backup_sepolicy, scon, sconlen, &ssid, SECSID_NULL, GFP_KERNEL, NULL, NULL);
+    if (length) {
+        goto out;
+    }
 
-    /* stock output: allowed, 0xffffffff, auditallow, auditdeny, seqno, flags */
-    if (sscanf(buf, "%x %x %x %x %u %x", &allowed, &ignored, &auditallow, &auditdeny, &seqno, &flags) != 6)
-        return length;
+    length =
+        security_context_to_sid_with_policy(backup_sepolicy, tcon, tconlen, &tsid, SECSID_NULL, GFP_KERNEL, NULL, NULL);
+    if (length) {
+        goto out;
+    }
 
-    if (tclass == SECCLASS_PROCESS && !strcmp(tcon, "system_server"))
-        allowed &= ~0x02000000U;
-    seqno = 1;
+    security_compute_av_user_with_policy(backup_sepolicy, ssid, tsid, tclass, &avd);
 
-    return scnprintf(buf, SIMPLE_TRANSACTION_LIMIT, "%x %x %x %x %u %x", allowed, 0xffffffff, auditallow, auditdeny,
-                     seqno, flags);
+    // stock reads 1; a loader load_policy may have bumped the backup before we load
+    avd.seqno = 1;
+    length = scnprintf(buf, SIMPLE_TRANSACTION_LIMIT, "%x %x %x %x %u %x", avd.allowed, 0xffffffff, avd.auditallow,
+                       avd.auditdeny, avd.seqno, avd.flags);
+out:
+    kfree(tcon);
+    kfree(scon);
+    return length;
 }
 
 static int my_setprocattr(const char *name, void *value, size_t size);
@@ -422,6 +237,77 @@ static u32 ptrace_parent_sid(void)
     return sid;
 }
 
+/*
+ * Types created at runtime through ksu's sepolicy API (ksud set_sepolicy, the
+ * manager's per-app rules). Their names are chosen by userspace and carry no
+ * ksu prefix, so the name check below cannot recognise them. Remember each new
+ * type as it appears: the hot path then stays a bounded string compare instead
+ * of a policy lookup.
+ */
+#define KSU_INJECTED_TYPE_MAX 32
+#define KSU_INJECTED_TYPE_LEN 64
+
+static char ksu_injected_types[KSU_INJECTED_TYPE_MAX][KSU_INJECTED_TYPE_LEN];
+static unsigned int ksu_injected_type_count;
+
+void ksu_selinux_hide_note_type(const char *name)
+{
+    unsigned int i, count;
+
+    if (!name || !name[0] || strlen(name) >= KSU_INJECTED_TYPE_LEN)
+        return;
+
+    count = READ_ONCE(ksu_injected_type_count);
+    for (i = 0; i < count; i++) {
+        if (!strcmp(ksu_injected_types[i], name))
+            return;
+    }
+
+    if (count >= KSU_INJECTED_TYPE_MAX) {
+        pr_warn("selinux_hide: injected type table full, %s is not hidden\n", name);
+        return;
+    }
+
+    strscpy(ksu_injected_types[count], name, KSU_INJECTED_TYPE_LEN);
+    /* publish only after the name is written: readers run on other CPUs */
+    smp_store_release(&ksu_injected_type_count, count + 1);
+}
+
+/* Compare the type field of "user:role:type[:mls]"; ctx is not NUL-terminated. */
+static bool ksu_ctx_type_equals(const char *ctx, size_t size, const char *type)
+{
+    size_t i, len, start = 0, colons = 0;
+
+    len = strlen(type);
+    for (i = 0; i < size; i++) {
+        if (ctx[i] == '\n')
+            break;
+        if (ctx[i] != ':')
+            continue;
+
+        colons++;
+        if (colons == 2) {
+            start = i + 1;
+        } else if (colons == 3) {
+            return (i - start) == len && !memcmp(ctx + start, type, len);
+        }
+    }
+
+    return false;
+}
+
+static bool ksu_is_injected_context(const char *ctx, size_t size)
+{
+    unsigned int i, count = smp_load_acquire(&ksu_injected_type_count);
+
+    for (i = 0; i < count; i++) {
+        if (ksu_ctx_type_equals(ctx, size, ksu_injected_types[i]))
+            return true;
+    }
+
+    return false;
+}
+
 typedef int (*setprocattr_fn)(const char *name, void *value, size_t size);
 static int __nocfi my_setprocattr(const char *name, void *value, size_t size)
 {
@@ -433,11 +319,10 @@ static int __nocfi my_setprocattr(const char *name, void *value, size_t size)
      *   - 非 app uid / 非 current：与本特性无关；
      *   - 合法上下文：交给原厂做 SETCURRENT / DYNTRANSITION / ptrace 检查，
      *     这里不重复实现，也不产生额外审计。
+     *
+     * 这里绝不能再查备份策略：写 attr/current 是 app 启动路径上的常驻操作，
+     * 一次策略树查找要多花约 2.5µs，而这正是时序侧信道要测的东西。
      */
-    if (unlikely(ksu_probe_mode & KSU_PROBE_SETPROCATTR)) {
-        goto call_orig;
-    }
-
     if (likely(current_uid().val < 10000)) {
         goto call_orig;
     }
@@ -459,13 +344,11 @@ static int __nocfi my_setprocattr(const char *name, void *value, size_t size)
     }
 
     /*
-     * Rejected before the stock handler runs: the live policy would accept a ksu
-     * context and actually switch the process domain, so answering "no such
-     * domain" afterwards would leave a visible side effect. Safe to decide first
-     * because the snapshot is validated at build time and falls back to
-     * fail-open, never to fail-closed.
+     * ksu/ksu_file 等私有 type 只存在于 live 策略，原厂策略必然不认，直接按
+     * 名字回答 -ENOENT，和原来“在备份策略里解析失败”等价，但不需要任何查找。
+     * 运行时注入的 type 名字不含 ksu，用创建时登记的表覆盖。
      */
-    if (!ksu_type_is_stock_known(str, size)) {
+    if (strnstr(str, "ksu", size) || strnstr(str, "lsposed", size) || ksu_is_injected_context(str, size)) {
         return -ENOENT;
     }
 
@@ -493,9 +376,6 @@ static int __nocfi my_inode_setxattr(struct dentry *dentry, const char *name, co
     struct common_audit_data ad;
     u32 sid = current_sid(), newsid, backup_sid;
     int rc, backup_rc;
-
-    if (unlikely(ksu_probe_mode & KSU_PROBE_SETXATTR))
-        goto call_orig;
 
     if (likely(current_uid().val < 10000) || strcmp(name, XATTR_NAME_SELINUX))
         goto call_orig;
@@ -673,7 +553,6 @@ static int ksu_selinux_hide_enable()
         pr_err("no backup sepolicy available, please save feature and reboot to retry!\n");
         return -EAGAIN;
     }
-    ksu_type_set_build();
     ret = selinux_hide_init_setxattr();
     if (ret) {
         pr_err("selinux_hide: init: setxattr helpers err: %d\n", ret);
@@ -884,7 +763,6 @@ void ksu_selinux_hide_drop_backup_if_unused()
     mutex_lock(&selinux_hide_mutex);
     if (!ksu_selinux_hide_keep_backup && backup_sepolicy) {
         pr_info("selinux_hide is not enabled - drop backup_sepolicy\n");
-        ksu_type_set_reset();
         sidtab_destroy(backup_sepolicy->sidtab);
         kfree(backup_sepolicy->sidtab);
         ksu_destroy_sepolicy(backup_sepolicy);
@@ -1315,6 +1193,7 @@ static int security_sid_to_context_with_policy(struct selinux_policy *policy, u3
     // removed: force
     entry = sidtab_search_entry(sidtab, sid);
     if (!entry) {
+        pr_err("SELinux: %s:  unrecognized SID %d\n", __func__, sid);
         rc = -EINVAL;
         goto out_unlock;
     }
@@ -1593,8 +1472,10 @@ static void context_struct_compute_av(struct policydb *policydb, struct context 
         xperms->len = 0;
     }
 
-    if (unlikely(!tclass || tclass > policydb->p_classes.nprim))
+    if (unlikely(!tclass || tclass > policydb->p_classes.nprim)) {
+        pr_warn_ratelimited("SELinux:  Invalid class %u\n", tclass);
         return;
+    }
 
     tclass_datum = policydb->class_val_to_struct[tclass - 1];
 
@@ -1665,9 +1546,8 @@ static void context_struct_compute_av(struct policydb *policydb, struct context 
     type_attribute_bounds_av(policydb, scontext, tcontext, tclass, avd);
 }
 
-static void __nocfi __maybe_unused security_compute_av_user_with_policy(struct selinux_policy *policy, u32 ssid,
-                                                                        u32 tsid, u16 tclass,
-                                                                        struct av_decision *avd)
+static void __nocfi security_compute_av_user_with_policy(struct selinux_policy *policy, u32 ssid, u32 tsid, u16 tclass,
+                                                         struct av_decision *avd)
 {
     struct policydb *policydb;
     struct sidtab *sidtab;
@@ -1681,16 +1561,20 @@ static void __nocfi __maybe_unused security_compute_av_user_with_policy(struct s
     sidtab = policy->sidtab;
 
     scontext = sidtab_search(sidtab, ssid);
-    if (!scontext)
+    if (!scontext) {
+        pr_err("SELinux: %s:  unrecognized SID %d\n", __func__, ssid);
         goto out;
+    }
 
     /* permissive domain? */
     if (ebitmap_get_bit(&policydb->permissive_map, scontext->type))
         avd->flags |= AVD_FLAGS_PERMISSIVE;
 
     tcontext = sidtab_search(sidtab, tsid);
-    if (!tcontext)
+    if (!tcontext) {
+        pr_err("SELinux: %s:  unrecognized SID %d\n", __func__, tsid);
         goto out;
+    }
 
     if (unlikely(!tclass)) {
         if (policydb->allow_unknown)

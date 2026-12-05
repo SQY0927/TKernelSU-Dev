@@ -834,6 +834,17 @@ bool ksu_exists(struct policydb *db, const char *type)
     return symtab_search(&db->p_types, type) != NULL;
 }
 
+void ksu_for_each_type(struct policydb *db, ksu_type_iter_fn fn, void *arg)
+{
+    struct hashtab_node *node;
+
+    ksu_hashtab_for_each(db->p_types.table, node)
+    {
+        if (node->key)
+            fn(node->key, arg);
+    }
+}
+
 bool ksu_set_original_types(struct policydb *db, struct policydb *orig_db, u32 policy_generation)
 {
     if (!db || !orig_db || !policy_generation || orig_db->p_types.nprim > db->p_types.nprim) {

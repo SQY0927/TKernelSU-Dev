@@ -17,6 +17,10 @@ bool ksu_enforce(struct policydb *db, const char *type);
 bool ksu_typeattribute(struct policydb *db, const char *type, const char *attr);
 bool ksu_exists(struct policydb *db, const char *type);
 
+// Walk every type name in the policy
+typedef void (*ksu_type_iter_fn)(const char *name, void *arg);
+void ksu_for_each_type(struct policydb *db, ksu_type_iter_fn fn, void *arg);
+
 // Return 1 when the type value is from the initial policy, 0 when it is not, and -1 when metadata is unavailable
 int ksu_type_is_original(struct policydb *db, u32 policy_generation, u32 type_value);
 bool ksu_set_original_types(struct policydb *db, struct policydb *orig_db, u32 policy_generation);

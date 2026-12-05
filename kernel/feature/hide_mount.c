@@ -14,7 +14,6 @@
 
 #include "arch.h"
 #include "infra/symbol_resolver.h"
-#include "hook/patch_memory.h"
 #include "klog.h" // IWYU pragma: keep
 #include "selinux/selinux.h"
 
@@ -116,115 +115,6 @@ static int hide_mount_return(struct kretprobe_instance *ri, struct pt_regs *regs
     return 0;
 }
 
-typedef int (*hide_mount_show_fn)(struct seq_file *m, void *v);
-
-static hide_mount_show_fn orig_mounts_show, orig_mountinfo_show, orig_mountstats_show;
-static void **mounts_show_slot, **mountinfo_show_slot, **mountstats_show_slot;
-
-static int hide_mount_show_common(struct seq_file *m, void *v, hide_mount_show_fn orig)
-{
-    size_t start = m ? m->count : 0;
-    int ret = orig(m, v);
-    size_t len;
-
-    if (ret || !m || m->count <= start || hide_mount_reader_exempt())
-        return ret;
-
-    len = m->count - start;
-    if (hide_mount_line_matches(m->buf + start, len))
-        m->count = start;
-    return ret;
-}
-
-static int my_show_vfsmnt(struct seq_file *m, void *v)
-{
-    return hide_mount_show_common(m, v, orig_mounts_show);
-}
-
-static int my_show_mountinfo(struct seq_file *m, void *v)
-{
-    return hide_mount_show_common(m, v, orig_mountinfo_show);
-}
-
-static int hide_mount_patch_show(const char *ops_name, const char *show_name, hide_mount_show_fn replacement,
-                                 hide_mount_show_fn *orig, void ***slot)
-{
-    unsigned long ops_addr = find_kernel_symbol_exact(ops_name);
-    unsigned long show_addr = find_kernel_symbol_exact(show_name);
-    void **show_slot;
-    hide_mount_show_fn cur;
-
-    if (!ops_addr || !show_addr)
-        return -ENOENT;
-
-    show_slot = (void **)(ops_addr + offsetof(struct seq_operations, show));
-    cur = (hide_mount_show_fn)READ_ONCE(*show_slot);
-    if (cur != (hide_mount_show_fn)show_addr)
-        return -EINVAL;
-
-    *orig = cur;
-    *slot = show_slot;
-    if (ksu_patch_text(show_slot, &replacement, sizeof(replacement), KSU_PATCH_TEXT_FLUSH_DCACHE)) {
-        *orig = NULL;
-        *slot = NULL;
-        return -EFAULT;
-    }
-    smp_wmb();
-    return 0;
-}
-
-static int hide_mount_install_show(void)
-{
-    int ret;
-
-    ret = hide_mount_patch_show("mounts_op", "show_vfsmnt", my_show_vfsmnt, &orig_mounts_show, &mounts_show_slot);
-    if (ret)
-        return ret;
-
-    ret = hide_mount_patch_show("mountinfo_op", "show_mountinfo", my_show_mountinfo, &orig_mountinfo_show,
-                                &mountinfo_show_slot);
-    if (ret) {
-        hide_mount_show_fn orig;
-
-        if (mounts_show_slot && orig_mounts_show) {
-            orig = orig_mounts_show;
-            ksu_patch_text(mounts_show_slot, &orig, sizeof(orig), KSU_PATCH_TEXT_FLUSH_DCACHE);
-            mounts_show_slot = NULL;
-            orig_mounts_show = NULL;
-        }
-        return ret;
-    }
-
-    /* mountstats also renders via show_mountinfo; optional symbol. */
-    (void)hide_mount_patch_show("mountstats_op", "show_mountinfo", my_show_mountinfo, &orig_mountstats_show,
-                                &mountstats_show_slot);
-    return 0;
-}
-
-static void hide_mount_uninstall_show(void)
-{
-    hide_mount_show_fn orig;
-
-    if (mountstats_show_slot && orig_mountstats_show) {
-        orig = orig_mountstats_show;
-        ksu_patch_text(mountstats_show_slot, &orig, sizeof(orig), KSU_PATCH_TEXT_FLUSH_DCACHE);
-        mountstats_show_slot = NULL;
-        orig_mountstats_show = NULL;
-    }
-    if (mountinfo_show_slot && orig_mountinfo_show) {
-        orig = orig_mountinfo_show;
-        ksu_patch_text(mountinfo_show_slot, &orig, sizeof(orig), KSU_PATCH_TEXT_FLUSH_DCACHE);
-        mountinfo_show_slot = NULL;
-        orig_mountinfo_show = NULL;
-    }
-    if (mounts_show_slot && orig_mounts_show) {
-        orig = orig_mounts_show;
-        ksu_patch_text(mounts_show_slot, &orig, sizeof(orig), KSU_PATCH_TEXT_FLUSH_DCACHE);
-        mounts_show_slot = NULL;
-        orig_mounts_show = NULL;
-    }
-}
-
 static struct kretprobe hide_mount_mounts_krp = {
     .entry_handler = hide_mount_entry,
     .handler = hide_mount_return,
@@ -290,22 +180,17 @@ void __init ksu_hide_mount_init(void)
         return;
     }
 
-    ret = hide_mount_install_show();
+    ret = hide_mount_install_one(&hide_mount_mounts_krp, "show_vfsmnt");
     if (ret) {
-        pr_warn("hide_mount: seq_ops patch failed: %d, fallback to kretprobe\n", ret);
+        pr_warn("hide_mount: show_vfsmnt unavailable: %d, feature inert\n", ret);
+        return;
+    }
 
-        ret = hide_mount_install_one(&hide_mount_mounts_krp, "show_vfsmnt");
-        if (ret) {
-            pr_warn("hide_mount: show_vfsmnt unavailable: %d, feature inert\n", ret);
-            return;
-        }
-
-        ret = hide_mount_install_one(&hide_mount_mountinfo_krp, "show_mountinfo");
-        if (ret) {
-            pr_warn("hide_mount: show_mountinfo unavailable: %d, feature inert\n", ret);
-            unregister_kretprobe(&hide_mount_mounts_krp);
-            return;
-        }
+    ret = hide_mount_install_one(&hide_mount_mountinfo_krp, "show_mountinfo");
+    if (ret) {
+        pr_warn("hide_mount: show_mountinfo unavailable: %d, feature inert\n", ret);
+        unregister_kretprobe(&hide_mount_mounts_krp);
+        return;
     }
 
     WRITE_ONCE(ksu_hide_mount_registered, true);
@@ -315,12 +200,8 @@ void __init ksu_hide_mount_init(void)
 void __exit ksu_hide_mount_exit(void)
 {
     if (READ_ONCE(ksu_hide_mount_registered)) {
-        if (mounts_show_slot || mountinfo_show_slot || mountstats_show_slot) {
-            hide_mount_uninstall_show();
-        } else {
-            unregister_kretprobe(&hide_mount_mountinfo_krp);
-            unregister_kretprobe(&hide_mount_mounts_krp);
-        }
+        unregister_kretprobe(&hide_mount_mountinfo_krp);
+        unregister_kretprobe(&hide_mount_mounts_krp);
         WRITE_ONCE(ksu_hide_mount_registered, false);
     }
 }

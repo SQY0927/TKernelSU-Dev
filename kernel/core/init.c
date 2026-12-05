@@ -99,15 +99,6 @@ module_param_named(norc, ksu_no_custom_rc, bool, 0);
 bool ksu_debug_log;
 module_param_named(ksu_debug_log, ksu_debug_log, bool, 0644);
 
-/*
- * Diagnostic switch for the selinuxfs probe hooks (see feature/selinux_hide.c).
- * Each bit makes one hook forward straight to the original handler, so the
- * kernel behaves exactly like stock at that entry point. Default 0 keeps the
- * normal hiding behaviour.
- */
-int ksu_probe_mode;
-module_param_named(probe_mode, ksu_probe_mode, int, 0644);
-
 #ifdef MODULE
 bool ksu_bundled = false;
 module_param_named(bundled, ksu_bundled, bool, 0);

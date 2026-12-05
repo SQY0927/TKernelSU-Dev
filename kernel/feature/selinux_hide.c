@@ -273,12 +273,37 @@ void ksu_selinux_hide_note_type(const char *name)
     smp_store_release(&ksu_injected_type_count, count + 1);
 }
 
-/* Compare the type field of "user:role:type[:mls]"; ctx is not NUL-terminated. */
-static bool ksu_ctx_type_equals(const char *ctx, size_t size, const char *type)
+/* Bounded substring search inside the type field; ctx is not NUL-terminated. */
+static bool ksu_slice_contains(const char *s, size_t len, const char *needle, size_t nlen)
 {
-    size_t i, len, start = 0, colons = 0;
+    size_t i;
 
-    len = strlen(type);
+    if (!nlen || nlen > len)
+        return false;
+
+    for (i = 0; i + nlen <= len; i++) {
+        if (!memcmp(s + i, needle, nlen))
+            return true;
+    }
+
+    return false;
+}
+
+/*
+ * True when the context names a domain that only exists in the live policy.
+ *
+ * One pass finds the type field of "user:role:type[:mls]"; the field alone is
+ * then matched, first against the names ksu creates and then against the types
+ * registered at runtime by the sepolicy API. A single bounded scan over the
+ * context is what keeps this below the noise floor of a timing probe, so do not
+ * add a second pass over the string here.
+ */
+static bool ksu_ctx_hides_domain(const char *ctx, size_t size)
+{
+    size_t i, start = 0, len = 0, colons = 0;
+    unsigned int n, count;
+    const char *type = NULL;
+
     for (i = 0; i < size; i++) {
         if (ctx[i] == '\n')
             break;
@@ -289,19 +314,23 @@ static bool ksu_ctx_type_equals(const char *ctx, size_t size, const char *type)
         if (colons == 2) {
             start = i + 1;
         } else if (colons == 3) {
-            return (i - start) == len && !memcmp(ctx + start, type, len);
+            type = ctx + start;
+            len = i - start;
+            break;
         }
     }
 
-    return false;
-}
+    if (!type || !len)
+        return false;
 
-static bool ksu_is_injected_context(const char *ctx, size_t size)
-{
-    unsigned int i, count = smp_load_acquire(&ksu_injected_type_count);
+    /* ksu adds exactly "ksu" and "ksu_file"; lsposed adds lsposed_* types */
+    if ((len >= 7 && !memcmp(type, "lsposed", 7)) || ksu_slice_contains(type, len, "ksu", 3))
+        return true;
 
-    for (i = 0; i < count; i++) {
-        if (ksu_ctx_type_equals(ctx, size, ksu_injected_types[i]))
+    /* injected types carry names chosen by userspace, so compare them exactly */
+    count = smp_load_acquire(&ksu_injected_type_count);
+    for (n = 0; n < count; n++) {
+        if (strlen(ksu_injected_types[n]) == len && !memcmp(ksu_injected_types[n], type, len))
             return true;
     }
 
@@ -316,9 +345,12 @@ static int __nocfi my_setprocattr(const char *name, void *value, size_t size)
     /*
      * 隐藏层只在“目标上下文属于 KSU 私有域”时回答不存在，其它任何情况都
      * 原样交给原厂实现：
-     *   - 非 app uid / 非 current：与本特性无关；
+     *   - 非 app uid / 非 current、exec：与本特性无关；
      *   - 合法上下文：交给原厂做 SETCURRENT / DYNTRANSITION / ptrace 检查，
      *     这里不重复实现，也不产生额外审计。
+     *
+     * "exec" 也必须覆盖：原厂对未知 type 返回 -EINVAL，如果漏掉，写
+     * attr/exec 会成功返回，调用方一次 write 就能分辨出内核被改过。
      *
      * 这里绝不能再查备份策略：写 attr/current 是 app 启动路径上的常驻操作，
      * 一次策略树查找要多花约 2.5µs，而这正是时序侧信道要测的东西。
@@ -327,7 +359,7 @@ static int __nocfi my_setprocattr(const char *name, void *value, size_t size)
         goto call_orig;
     }
 
-    if (strcmp(name, "current")) {
+    if (strcmp(name, "current") && strcmp(name, "exec")) {
         goto call_orig;
     }
 
@@ -344,12 +376,13 @@ static int __nocfi my_setprocattr(const char *name, void *value, size_t size)
     }
 
     /*
-     * ksu/ksu_file 等私有 type 只存在于 live 策略，原厂策略必然不认，直接按
-     * 名字回答 -ENOENT，和原来“在备份策略里解析失败”等价，但不需要任何查找。
-     * 运行时注入的 type 名字不含 ksu，用创建时登记的表覆盖。
+     * ksu/ksu_file 等私有 type 只存在于 live 策略，原厂策略必然不认。这里必须
+     * 回答 -EINVAL：原厂对未知 type 返回的就是 -EINVAL，换成 -ENOENT 会让调用
+     * 方仅凭 errno 就分辨出内核被改过。判定本身不需要任何策略查找。
+     * 运行时经 sepolicy API 注入的 type 名字不含 ksu，用创建时登记的表覆盖。
      */
-    if (strnstr(str, "ksu", size) || strnstr(str, "lsposed", size) || ksu_is_injected_context(str, size)) {
-        return -ENOENT;
+    if (ksu_ctx_hides_domain(str, size)) {
+        return -EINVAL;
     }
 
 call_orig:

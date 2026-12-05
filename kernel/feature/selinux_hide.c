@@ -248,18 +248,24 @@ static u32 ptrace_parent_sid(void)
 #define KSU_INJECTED_TYPE_LEN 64
 
 static char ksu_injected_types[KSU_INJECTED_TYPE_MAX][KSU_INJECTED_TYPE_LEN];
+static u8 ksu_injected_type_len[KSU_INJECTED_TYPE_MAX];
 static unsigned int ksu_injected_type_count;
 
 void ksu_selinux_hide_note_type(const char *name)
 {
     unsigned int i, count;
+    size_t len;
 
-    if (!name || !name[0] || strlen(name) >= KSU_INJECTED_TYPE_LEN)
+    if (!name || !name[0])
+        return;
+
+    len = strlen(name);
+    if (!len || len >= KSU_INJECTED_TYPE_LEN)
         return;
 
     count = READ_ONCE(ksu_injected_type_count);
     for (i = 0; i < count; i++) {
-        if (!strcmp(ksu_injected_types[i], name))
+        if (ksu_injected_type_len[i] == len && !memcmp(ksu_injected_types[i], name, len))
             return;
     }
 
@@ -268,50 +274,44 @@ void ksu_selinux_hide_note_type(const char *name)
         return;
     }
 
-    strscpy(ksu_injected_types[count], name, KSU_INJECTED_TYPE_LEN);
+    memcpy(ksu_injected_types[count], name, len + 1);
+    WRITE_ONCE(ksu_injected_type_len[count], (u8)len);
     /* publish only after the name is written: readers run on other CPUs */
     smp_store_release(&ksu_injected_type_count, count + 1);
-}
-
-/* Bounded substring search inside the type field; ctx is not NUL-terminated. */
-static bool ksu_slice_contains(const char *s, size_t len, const char *needle, size_t nlen)
-{
-    size_t i;
-
-    if (!nlen || nlen > len)
-        return false;
-
-    for (i = 0; i + nlen <= len; i++) {
-        if (!memcmp(s + i, needle, nlen))
-            return true;
-    }
-
-    return false;
 }
 
 /*
  * True when the context names a domain that only exists in the live policy.
  *
- * One pass finds the type field of "user:role:type[:mls]"; the field alone is
- * then matched, first against the names ksu creates and then against the types
- * registered at runtime by the sepolicy API. A single bounded scan over the
- * context is what keeps this below the noise floor of a timing probe, so do not
- * add a second pass over the string here.
+ * A single pass both locates the type field of "user:role:type[:mls]" and
+ * scans that field for "ksu", so the hot path touches every byte once. The
+ * three-byte compare is spelled out instead of going through memcmp(): with a
+ * runtime length that is an out-of-line call per byte offset, which alone cost
+ * far more than the rest of this function. Do not add a second pass here.
  */
-static bool ksu_ctx_hides_domain(const char *ctx, size_t size)
+static __always_inline bool ksu_ctx_hides_domain(const char *ctx, size_t size)
 {
-    size_t i, start = 0, len = 0, colons = 0;
-    unsigned int n, count;
+    size_t i, start = 0, len = 0;
+    unsigned int colons = 0, n, count;
     const char *type = NULL;
+    bool ksu = false;
 
     for (i = 0; i < size; i++) {
-        if (ctx[i] == '\n')
+        char c = ctx[i];
+
+        if (c == '\n')
             break;
-        if (ctx[i] != ':')
+
+        /* inside the type field: a window never straddles into the next field
+         * in a way that could match, because ':' is not part of "ksu" */
+        if (colons >= 2 && c != ':' && i + 2 < size &&
+            c == 'k' && ctx[i + 1] == 's' && ctx[i + 2] == 'u')
+            ksu = true;
+
+        if (c != ':')
             continue;
 
-        colons++;
-        if (colons == 2) {
+        if (++colons == 2) {
             start = i + 1;
         } else if (colons == 3) {
             type = ctx + start;
@@ -324,13 +324,13 @@ static bool ksu_ctx_hides_domain(const char *ctx, size_t size)
         return false;
 
     /* ksu adds exactly "ksu" and "ksu_file"; lsposed adds lsposed_* types */
-    if ((len >= 7 && !memcmp(type, "lsposed", 7)) || ksu_slice_contains(type, len, "ksu", 3))
+    if (ksu || (len >= 7 && !memcmp(type, "lsposed", 7)))
         return true;
 
     /* injected types carry names chosen by userspace, so compare them exactly */
     count = smp_load_acquire(&ksu_injected_type_count);
     for (n = 0; n < count; n++) {
-        if (strlen(ksu_injected_types[n]) == len && !memcmp(ksu_injected_types[n], type, len))
+        if (ksu_injected_type_len[n] == len && !memcmp(ksu_injected_types[n], type, len))
             return true;
     }
 
@@ -359,9 +359,12 @@ static int __nocfi my_setprocattr(const char *name, void *value, size_t size)
         goto call_orig;
     }
 
-    if (strcmp(name, "current") && strcmp(name, "exec")) {
+    /* attr names are a fixed set: "current" and "exec" are the only ones that
+     * matter here, so reject everything else on the first byte */
+    if (name[0] != 'c' && name[0] != 'e')
         goto call_orig;
-    }
+    if (strcmp(name, "current") && strcmp(name, "exec"))
+        goto call_orig;
 
     if (!size || !str[0] || str[0] == '\n') {
         goto call_orig;

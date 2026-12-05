@@ -110,41 +110,17 @@ static ssize_t my_write_context(struct file *file, char *buf, size_t size)
     char *canon = NULL;
     u32 sid, len;
     ssize_t length;
-    struct selinux_policy *live;
-    int orig_rc = 0;
 
     length =
         ksu_avc_has_perm_compat(current_sid(), SECINITSID_SECURITY, SECCLASS_SECURITY, SECURITY__CHECK_CONTEXT, NULL);
     if (length)
         goto out;
-
-    /*
-     * 答案取 live 策略：备份策略是加载时的快照，ksud 开机注入新规则后它就
-     * 落后了，context/access 两个接口会和实际执法对不上。私有 type（ksu、
-     * su、运行时注入）在备份策略里不存在，所以 live 解析会按“未知类型”拒掉，
-     * 行为和原厂一致。
-     */
-    length = security_context_to_sid_live(buf, size, &sid);
-    if (length == -EAGAIN) {
-        u32 live_sid = SECSID_NULL;
-
-        length = security_context_to_sid_with_policy(backup_sepolicy, buf, size, &sid, SECSID_NULL, GFP_KERNEL,
-                                                     &live_sid, &orig_rc);
-        if (!length && !orig_rc)
-            sid = live_sid;
-        else if (!length)
-            length = -EINVAL;
-    }
+    length = security_context_to_sid_with_policy(backup_sepolicy, buf, size, &sid, SECSID_NULL, GFP_KERNEL, NULL, NULL);
     if (length) {
         goto out;
     }
 
-    rcu_read_lock();
-    length = -EINVAL;
-    live = rcu_dereference(selinux_state.policy);
-    if (live)
-        length = security_sid_to_context_with_policy(live, sid, &canon, &len);
-    rcu_read_unlock();
+    length = security_sid_to_context_with_policy(backup_sepolicy, sid, &canon, &len);
     if (length)
         goto out;
 
@@ -171,12 +147,9 @@ static ssize_t my_write_access(struct file *file, char *buf, size_t size)
     }
     char *scon = NULL, *tcon = NULL;
     u32 ssid, tsid, sconlen, tconlen;
-    u32 ssid_live = SECSID_NULL, tsid_live = SECSID_NULL;
     u16 tclass;
-    struct av_decision avd, stock_avd;
+    struct av_decision avd;
     ssize_t length;
-    int ssid_orig_rc = 0, tsid_orig_rc = 0;
-    struct selinux_policy *live;
 
     length = ksu_avc_has_perm_compat(current_sid(), SECINITSID_SECURITY, SECCLASS_SECURITY, SECURITY__COMPUTE_AV, NULL);
     if (length)
@@ -199,43 +172,19 @@ static ssize_t my_write_access(struct file *file, char *buf, size_t size)
     sconlen = strlen(scon);
     tconlen = strlen(tcon);
 
-    length = security_context_to_sid_with_policy(backup_sepolicy, scon, sconlen, &ssid, SECSID_NULL, GFP_KERNEL,
-                                                 &ssid_live, &ssid_orig_rc);
+    length =
+        security_context_to_sid_with_policy(backup_sepolicy, scon, sconlen, &ssid, SECSID_NULL, GFP_KERNEL, NULL, NULL);
     if (length) {
         goto out;
     }
-    if (ssid_orig_rc) {
-        length = -EINVAL;
-        goto out;
-    }
 
-    length = security_context_to_sid_with_policy(backup_sepolicy, tcon, tconlen, &tsid, SECSID_NULL, GFP_KERNEL,
-                                                 &tsid_live, &tsid_orig_rc);
+    length =
+        security_context_to_sid_with_policy(backup_sepolicy, tcon, tconlen, &tsid, SECSID_NULL, GFP_KERNEL, NULL, NULL);
     if (length) {
         goto out;
     }
-    if (tsid_orig_rc) {
-        length = -EINVAL;
-        goto out;
-    }
 
-    /*
-     * 权限判定用 live，和实际执法一致；两个审计位必须保留 stock 的值——KSU
-     * 自己加的 dontaudit 只存在于 live，直接取会把它泄出去（查 system_server
-     * 这类域时 auditdeny 会从 0xffffffff 变成 0）。
-     */
-    security_compute_av_user_with_policy(backup_sepolicy, ssid, tsid, tclass, &stock_avd);
-
-    rcu_read_lock();
-    live = rcu_dereference(selinux_state.policy);
-    if (live)
-        security_compute_av_user_with_policy(live, ssid_live, tsid_live, tclass, &avd);
-    else
-        avd = stock_avd;
-    rcu_read_unlock();
-
-    avd.auditallow = stock_avd.auditallow;
-    avd.auditdeny = stock_avd.auditdeny;
+    security_compute_av_user_with_policy(backup_sepolicy, ssid, tsid, tclass, &avd);
 
     // stock reads 1; a loader load_policy may have bumped the backup before we load
     avd.seqno = 1;
@@ -636,8 +585,8 @@ static int ksu_selinux_hide_enable()
 {
     int ret;
     pr_info("selinux_hide: init selinux hide\n");
-    if (!backup_sepolicy) {
-        pr_err("no backup sepolicy available, please save feature and reboot to retry!\n");
+    if (!backup_sepolicy && !ksu_try_capture_backup_sepolicy()) {
+        pr_err("selinux_hide: no stock policy available yet, retry at a later boot stage\n");
         return -EAGAIN;
     }
     ret = selinux_hide_init_setxattr();

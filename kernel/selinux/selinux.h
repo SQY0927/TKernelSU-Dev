@@ -34,6 +34,11 @@ bool is_adbd(const struct cred *cred);
 
 void apply_kernelsu_rules();
 
+/* Capture the pristine platform policy as the hide layer's stock view. Only
+ * succeeds once, and only while the live policy is an unmodified platform
+ * policy. */
+bool ksu_try_capture_backup_sepolicy(void);
+
 int handle_sepolicy(void __user *user_data, u64 data_len);
 
 void setup_ksu_cred();

@@ -44,6 +44,78 @@ static void reset_avc_cache(u32 seqno)
     selinux_xfrm_notify_policyload();
 }
 
+/*
+ * 拍快照的前提，也就是“拍照点”：
+ *
+ *   1. 必须是完整加载的平台策略。初始策略里没有 untrusted_app，拍它会让所有
+ *      查询都答错；
+ *   2. 不能是已经被改过的策略。live 里出现 ksu 类型说明它已经带上了 KSU 或
+ *      模块下发的规则（例如 zyGISK 的 execmem 授权），拍下来等于把这些规则
+ *      当成原厂规则，隐藏层会照着它们回答。
+ *
+ * 两个条件任一不满足就留空，等 enable 时或下一次强制特性重试时再拍。
+ */
+static bool ksu_capture_backup_locked(struct selinux_policy *old_pol)
+{
+    struct policydb *db;
+
+    if (backup_sepolicy)
+        return true;
+    if (!old_pol)
+        return false;
+
+    db = &old_pol->policydb;
+    if (!ksu_exists(db, "untrusted_app")) {
+        pr_err("selinux_hide: platform policy not loaded yet, backup deferred\n");
+        return false;
+    }
+    if (ksu_exists(db, KERNEL_SU_DOMAIN)) {
+        pr_err("selinux_hide: live policy already carries ksu rules, backup deferred\n");
+        return false;
+    }
+
+    backup_sepolicy = ksu_dup_sepolicy(old_pol);
+    if (IS_ERR(backup_sepolicy)) {
+        pr_err("failed to create backup sepolicy: %ld\n", PTR_ERR(backup_sepolicy));
+        backup_sepolicy = NULL;
+        return false;
+    }
+
+    backup_sepolicy->sidtab = kzalloc(sizeof(*backup_sepolicy->sidtab), GFP_KERNEL);
+    if (!backup_sepolicy->sidtab) {
+        pr_err("failed to alloc backup sidtab\n");
+        ksu_destroy_sepolicy(backup_sepolicy);
+        backup_sepolicy = NULL;
+        return false;
+    }
+
+    if (policydb_load_isids(&backup_sepolicy->policydb, backup_sepolicy->sidtab)) {
+        pr_err("failed to load isids for backup sepolicy\n");
+        kfree(backup_sepolicy->sidtab);
+        ksu_destroy_sepolicy(backup_sepolicy);
+        backup_sepolicy = NULL;
+        return false;
+    }
+
+    pr_info("backup sepolicy success! latest_granting=%d\n", backup_sepolicy->latest_granting);
+    return true;
+}
+
+/* Retry point for the feature enable path: the platform policy may have been
+ * unavailable when the module was loaded. */
+bool ksu_try_capture_backup_sepolicy(void)
+{
+    struct selinux_policy *old_pol;
+    bool ok;
+
+    mutex_lock(&selinux_state.policy_mutex);
+    old_pol = rcu_dereference_protected(selinux_state.policy, lockdep_is_held(&selinux_state.policy_mutex));
+    ok = ksu_capture_backup_locked(old_pol);
+    mutex_unlock(&selinux_state.policy_mutex);
+
+    return ok;
+}
+
 void apply_kernelsu_rules()
 {
     struct selinux_policy *pol, *old_pol;
@@ -56,28 +128,7 @@ void apply_kernelsu_rules()
     mutex_lock(&selinux_state.policy_mutex);
 
     old_pol = rcu_dereference_protected(selinux_state.policy, lockdep_is_held(&selinux_state.policy_mutex));
-    backup_sepolicy = ksu_dup_sepolicy(old_pol);
-    if (IS_ERR(backup_sepolicy)) {
-        pr_err("failed to create backup sepolicy: %ld\n", PTR_ERR(backup_sepolicy));
-        backup_sepolicy = NULL;
-    } else {
-        backup_sepolicy->sidtab = kzalloc(sizeof(*backup_sepolicy->sidtab), GFP_KERNEL);
-        if (!backup_sepolicy->sidtab) {
-            pr_err("failed to alloc backup sidtab\n");
-            ksu_destroy_sepolicy(backup_sepolicy);
-            backup_sepolicy = NULL;
-        } else {
-            int ret = policydb_load_isids(&backup_sepolicy->policydb, backup_sepolicy->sidtab);
-            if (ret) {
-                pr_err("failed to load isids for backup sepolicy: %d!\n", ret);
-                kfree(backup_sepolicy->sidtab);
-                ksu_destroy_sepolicy(backup_sepolicy);
-                backup_sepolicy = NULL;
-            } else {
-                pr_info("backup sepolicy success! latest_granting=%d\n", backup_sepolicy->latest_granting);
-            }
-        }
-    }
+    ksu_capture_backup_locked(old_pol);
     pol = ksu_dup_sepolicy(old_pol);
     if (IS_ERR(pol)) {
         pr_err("failed to dup selinux_policy: %ld\n", PTR_ERR(pol));
